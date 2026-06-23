@@ -1,0 +1,910 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Summer Afternoon - 人物運動 & 鏡頭跟隨 展示</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #87CEEB; }
+  canvas { display: block; }
+  #info {
+    position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
+    color: white; font-family: 'Segoe UI', sans-serif; font-size: 14px;
+    background: rgba(0,0,0,0.5); padding: 10px 20px; border-radius: 8px;
+    pointer-events: none; text-align: center; user-select: none;
+  }
+  #crosshair {
+    position: absolute; top: 50%; left: 50%;
+    width: 4px; height: 4px; transform: translate(-50%,-50%);
+    background: white; border-radius: 50%; pointer-events: none;
+    opacity: 0.6;
+  }
+</style>
+</head>
+<body>
+<div id="info">載入角色中...</div>
+<div id="crosshair"></div>
+
+<script src="./assets/libs/draco/draco_wasm_wrapper.js"></script>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ============================================================
+// 工具函數
+// ============================================================
+const math = {
+  lerp(a, b, t) { return a + (b - a) * t; },
+  lerpFPS(a, b, t) {
+    if (t >= 1) return b;
+    return a + (b - a) * Math.min(1, t * (1 / Math.max(0.001, 1/60)));
+  },
+  lerpCoefFPS(t) {
+    if (t >= 1) return 1;
+    return 1 - Math.pow(1 - t, 1 / Math.max(0.001, 1/60));
+  },
+  clamp(v, min, max) { return Math.max(min, Math.min(max, v)); },
+  smoothstep(edge0, edge1, x) {
+    const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  },
+  getShortestRotationAngle(a, b) {
+    let diff = b - a;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    return diff;
+  },
+  fit(v, oldMin, oldMax, newMin, newMax) {
+    return newMin + (v - oldMin) / (oldMax - oldMin) * (newMax - newMin);
+  }
+};
+
+// ============================================================
+// 自訂 .bin 解碼器 (還原 CustomDRACOLoader)
+// ============================================================
+const _decoder = new TextDecoder();
+
+// Draco 屬性類型常量
+const DRACO_POSITION = 0;
+const DRACO_NORMAL   = 1;
+const DRACO_COLOR    = 2;
+const DRACO_TEXCOORD = 3;
+const DRACO_GENERIC  = 4;
+
+class CustomDRACOLoader {
+  constructor() {
+    this._initPromise = null;
+    this._draco = null;
+    this._decoderModule = null;
+  }
+
+  async _ensureDecoder() {
+    if (this._draco) return;
+    if (this._initPromise) return this._initPromise;
+    this._initPromise = (async () => {
+      try {
+        console.log('[Draco] 載入 WASM 解碼器...');
+        const res = await fetch('./assets/libs/draco/draco_decoder.wasm');
+        if (!res.ok) throw new Error('WASM fetch failed: ' + res.status);
+        const wasmBin = await res.arrayBuffer();
+        this._decoderModule = await DracoDecoderModule({ wasmBinary: wasmBin });
+        this._draco = new this._decoderModule.Decoder();
+        console.log('[Draco] 解碼器初始化完成');
+      } catch (e) {
+        console.error('[Draco] 解碼器初始化失敗:', e);
+        document.getElementById('info').textContent = '解碼器載入失敗，請使用本地伺服器開啟此頁面（非 file:// 協議）';
+        throw e;
+      }
+    })();
+    return this._initPromise;
+  }
+
+  async loadGeometry(url) {
+    await this._ensureDecoder();
+
+    console.log('[Draco] 載入:', url);
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('載入 ' + url + ' 失敗: ' + res.status);
+    const buf = await res.arrayBuffer();
+    const data = new Uint8Array(buf);
+
+    // 解析自訂頭部
+    const jsonLen = parseInt(_decoder.decode(data.slice(0, 10)));
+    const meta = JSON.parse(_decoder.decode(data.slice(10, 10 + jsonLen)));
+    const dracoData = data.slice(10 + jsonLen);
+
+    // 用 WASM 解碼 Draco 數據
+    const buffer = new this._decoderModule.DecoderBuffer();
+    buffer.Init(new Int8Array(dracoData.buffer, dracoData.byteOffset, dracoData.byteLength), dracoData.byteLength);
+
+    const geomType = this._draco.GetEncodedGeometryType(buffer);
+    const mod = this._decoderModule;
+    let isMesh = (geomType === mod.TRIANGULAR_MESH);
+    let isPointCloud = (geomType === mod.POINT_CLOUD);
+
+    if (!isMesh && !isPointCloud) {
+      mod.destroy(buffer);
+      throw new Error('不支援的幾何類型: ' + geomType);
+    }
+
+    let dracoObj, numPoints, numFaces = 0;
+    if (isMesh) {
+      dracoObj = new mod.Mesh();
+      const decodeStatus = this._draco.DecodeBufferToMesh(buffer, dracoObj);
+      mod.destroy(buffer);
+      if (!decodeStatus.ok()) {
+        mod.destroy(dracoObj);
+        throw new Error('Draco 網格解碼失敗: ' + decodeStatus.error_msg());
+      }
+      numFaces = dracoObj.num_faces();
+    } else {
+      dracoObj = new mod.PointCloud();
+      const decodeStatus = this._draco.DecodeBufferToPointCloud(buffer, dracoObj);
+      mod.destroy(buffer);
+      if (!decodeStatus.ok()) {
+        mod.destroy(dracoObj);
+        throw new Error('Draco 點雲解碼失敗: ' + decodeStatus.error_msg());
+      }
+    }
+    numPoints = dracoObj.num_points();
+
+    // 建立 Three.js BufferGeometry
+    const geo = new THREE.BufferGeometry();
+    const numAttrs = dracoObj.num_attributes();
+
+    // 從 metadata 收集非標準屬性名（非 position/normal/uv/color）
+    const stdNames = new Set(['position', 'normal', 'uv', 'color']);
+    const nonStdNames = meta.attributes
+      ? meta.attributes.map(a => a[0]).filter(n => !stdNames.has(n))
+      : [];
+    let genericIdx = 0;
+
+    for (let i = 0; i < numAttrs; i++) {
+      const attr = this._draco.GetAttribute(dracoObj, i);
+      if (!attr) continue;
+
+      const attrType = attr.attribute_type();
+      const dataType = attr.data_type();
+      const numComponents = attr.num_components();
+
+      let threeName;
+      switch (attrType) {
+        case DRACO_POSITION: threeName = 'position'; break;
+        case DRACO_NORMAL:   threeName = 'normal'; break;
+        case DRACO_COLOR:    threeName = 'color'; break;
+        case DRACO_TEXCOORD: threeName = 'uv'; break;
+        case DRACO_GENERIC:
+          threeName = genericIdx < nonStdNames.length
+            ? nonStdNames[genericIdx++]
+            : 'generic_' + (genericIdx++);
+          break;
+        default:
+          threeName = 'attr_' + i;
+          break;
+      }
+
+      // 讀取屬性數據
+      if (dataType === mod.DT_FLOAT32 || dataType === 9) {
+        const arr = new Float32Array(numPoints * numComponents);
+        const dracoArr = new mod.DracoFloat32Array();
+        this._draco.GetAttributeFloatForAllPoints(dracoObj, attr, dracoArr);
+        for (let j = 0; j < numPoints * numComponents; j++) arr[j] = dracoArr.GetValue(j);
+        mod.destroy(dracoArr);
+        geo.setAttribute(threeName, new THREE.BufferAttribute(arr, numComponents));
+      } else {
+        // 整數類型
+        const dracoArr = new mod.DracoInt32Array();
+        this._draco.GetAttributeIntForAllPoints(dracoObj, attr, dracoArr);
+
+        const total = numPoints * numComponents;
+        if (dataType === 2 || dataType === mod.DT_UINT8) {
+          const arr = new Uint8Array(total);
+          for (let j = 0; j < total; j++) arr[j] = dracoArr.GetValue(j);
+          geo.setAttribute(threeName, new THREE.BufferAttribute(arr, numComponents));
+        } else if (dataType === 4 || dataType === mod.DT_UINT16) {
+          const arr = new Uint16Array(total);
+          for (let j = 0; j < total; j++) arr[j] = dracoArr.GetValue(j);
+          geo.setAttribute(threeName, new THREE.BufferAttribute(arr, numComponents));
+        } else if (dataType === 1 || dataType === mod.DT_INT8) {
+          const arr = new Int8Array(total);
+          for (let j = 0; j < total; j++) arr[j] = dracoArr.GetValue(j);
+          geo.setAttribute(threeName, new THREE.BufferAttribute(arr, numComponents));
+        } else if (dataType === 3 || dataType === mod.DT_INT16) {
+          const arr = new Int16Array(total);
+          for (let j = 0; j < total; j++) arr[j] = dracoArr.GetValue(j);
+          geo.setAttribute(threeName, new THREE.BufferAttribute(arr, numComponents));
+        } else {
+          const arr = new Uint16Array(total);
+          for (let j = 0; j < total; j++) arr[j] = dracoArr.GetValue(j);
+          geo.setAttribute(threeName, new THREE.BufferAttribute(arr, numComponents));
+        }
+        mod.destroy(dracoArr);
+      }
+    }
+
+    // 讀取索引（僅網格有面）
+    if (isMesh && numFaces > 0) {
+      const indices = new (numPoints > 65535 ? Uint32Array : Uint16Array)(numFaces * 3);
+      const face = new mod.DracoInt32Array();
+      for (let i = 0; i < numFaces; i++) {
+        this._draco.GetFaceFromMesh(dracoObj, i, face);
+        indices[i * 3]     = face.GetValue(0);
+        indices[i * 3 + 1] = face.GetValue(1);
+        indices[i * 3 + 2] = face.GetValue(2);
+      }
+      mod.destroy(face);
+      geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    }
+
+    if (meta.userData) geo.userData = meta.userData;
+
+    mod.destroy(dracoObj);
+    console.log('[Draco] 完成:', url, '-', numPoints, '頂點,', numFaces, '面');
+    return geo;
+  }
+}
+
+function createSkin(meshGeo, bonesGeo) {
+  const bones = [];
+  const pA = bonesGeo.attributes.position, qA = bonesGeo.attributes.quaternion;
+  const sA = bonesGeo.attributes.scale, hA = bonesGeo.attributes.hierarchy;
+  for (let i = 0; i < pA.count; i++) {
+    const b = new THREE.Bone(); b.name = `bone_${i}`;
+    b.position.fromArray(pA.array, i * 3);
+    b.quaternion.fromArray(qA.array, i * 4).normalize();
+    b.scale.fromArray(sA.array, i * 3);
+    bones.push(b);
+  }
+  const roots = [];
+  for (let i = 0; i < pA.count; i++) {
+    const p = hA.array[i] - 1;
+    p === -1 ? roots.push(i) : bones[p].add(bones[i]);
+  }
+  const skeleton = new THREE.Skeleton(bones);
+  const mesh = new THREE.SkinnedMesh(meshGeo, new THREE.MeshStandardMaterial({
+    color: 0x4a9eff, roughness: 0.3, metalness: 0.05, skinning: true,
+  }));
+  roots.forEach(i => mesh.add(skeleton.bones[i]));
+  mesh.bind(skeleton); mesh.normalizeSkinWeights();
+  return mesh;
+}
+
+function createSkinAnimation(name, animGeo) {
+  const { frames, fps } = animGeo.userData;
+  const boneCount = animGeo.attributes.position.count / frames;
+  const duration = frames / fps;
+  const step = duration / (frames - 1);
+  const times = Array.from({ length: frames }, (_, i) => i * step);
+  const tracks = [];
+  ['position', 'quaternion', 'scale'].forEach(attr => {
+    const a = animGeo.attributes[attr]; if (!a) return;
+    for (let b = 0; b < boneCount; b++) {
+      const vals = [];
+      for (let f = 0; f < frames; f++) {
+        const off = f * boneCount * a.itemSize + b * a.itemSize;
+        for (let j = 0; j < a.itemSize; j++) vals.push(a.array[off + j]);
+      }
+      const TC = a.itemSize === 4 ? THREE.QuaternionKeyframeTrack : THREE.VectorKeyframeTrack;
+      tracks.push(new TC(`bone_${b}.${attr}`, times, vals, THREE.InterpolateLinear));
+    }
+  });
+  return new THREE.AnimationClip(name, duration, tracks);
+}
+
+// ============================================================
+// 1. 鍵盤/滑鼠 輸入 (controls)
+// ============================================================
+class Controls {
+  constructor(charObj) {
+    this._characters = charObj;
+    this._moveKeysPressed = [false, false, false, false]; // 前後左右
+    this._jumpRequested = false;
+    this._jumpKeyLocked = false;
+    this._mouseRightTime = 0;
+
+    this._onKey = this._onKey.bind(this);
+    this._onMouseDown = this._onMouseDown.bind(this);
+    this._onMouseUp = this._onMouseUp.bind(this);
+    this._onContextMenu = e => e.preventDefault();
+
+    window.addEventListener('keydown', this._onKey);
+    window.addEventListener('keyup', this._onKey);
+    window.addEventListener('mousedown', this._onMouseDown);
+    window.addEventListener('mouseup', this._onMouseUp);
+    window.addEventListener('contextmenu', this._onContextMenu);
+  }
+
+  dispose() {
+    window.removeEventListener('keydown', this._onKey);
+    window.removeEventListener('keyup', this._onKey);
+    window.removeEventListener('mousedown', this._onMouseDown);
+    window.removeEventListener('mouseup', this._onMouseUp);
+    window.removeEventListener('contextmenu', this._onContextMenu);
+  }
+
+  _onKey(e) {
+    const pressed = e.type === 'keydown';
+    switch (e.code) {
+      case 'KeyW': case 'ArrowUp':    this._moveKeysPressed[0] = pressed; break;
+      case 'KeyS': case 'ArrowDown':  this._moveKeysPressed[1] = pressed; break;
+      case 'KeyA': case 'ArrowLeft':  this._moveKeysPressed[2] = pressed; break;
+      case 'KeyD': case 'ArrowRight': this._moveKeysPressed[3] = pressed; break;
+      case 'Space':
+        if (pressed) this._requestJump(true);
+        else this._requestJump(false);
+        break;
+    }
+  }
+
+  _requestJump(should) {
+    if (should) {
+      if (!this._jumpKeyLocked) {
+        this._jumpKeyLocked = true;
+        this._jumpRequested = true;
+        setTimeout(() => { this._jumpRequested = false; }, 100);
+      }
+    } else {
+      this._jumpKeyLocked = false;
+    }
+  }
+
+  _onMouseDown(e) {
+    if (e.button === 2) this._mouseRightTime = performance.now();
+  }
+
+  _onMouseUp(e) {
+    if (e.button === 2 && (performance.now() - this._mouseRightTime) < 300) {
+      this._requestJump(true);
+      setTimeout(() => this._requestJump(false), 50);
+    }
+  }
+
+  // 每幀取得輸入方向向量
+  getInput() {
+    const dir = new THREE.Vector3(0, 0, 0);
+    if (this._moveKeysPressed[0]) dir.z -= 1; // 前
+    if (this._moveKeysPressed[1]) dir.z += 1; // 後
+    if (this._moveKeysPressed[2]) dir.x -= 1; // 左
+    if (this._moveKeysPressed[3]) dir.x += 1; // 右
+    if (dir.lengthSq() > 0) dir.normalize();
+    return dir;
+  }
+
+  get jumpRequested() { return this._jumpRequested; }
+}
+
+// ============================================================
+// 2. 角色物理 (簡化版本)
+// ============================================================
+class CharacterPhysics {
+  constructor(mesh, options = {}) {
+    this.mesh = mesh;
+    this.mesh.userData.velocity = new THREE.Vector3();
+    this.mesh.userData.isOnFloor = false;
+    this.mesh.userData.gravity = -15;
+
+    this.positionForce = options.positionForce || 4;
+    this.damp = options.damp || 0.88;
+    this.jumpForce = options.jumpForce || 6;
+    this.floorY = options.floorY || 0;
+  }
+
+  update(delta, inputDir, jumpRequested, cameraQuat) {
+    const vel = this.mesh.userData.velocity;
+    const pos = this.mesh.position;
+
+    // 將輸入方向從鏡頭空間轉換到世界空間
+    const moveDir = new THREE.Vector3();
+    if (inputDir.lengthSq() > 0.001) {
+      moveDir.copy(inputDir);
+      moveDir.applyQuaternion(cameraQuat);
+      moveDir.y = 0;
+      moveDir.normalize();
+    }
+
+    // 計算水平加速度
+    const accel = moveDir.clone().multiplyScalar(this.positionForce);
+
+    // 水平速度 += 加速度 * delta
+    vel.x += accel.x * delta;
+    vel.z += accel.z * delta;
+
+    // 水平阻尼
+    vel.x *= Math.pow(this.damp, delta * 60);
+    vel.z *= Math.pow(this.damp, delta * 60);
+
+    // 重力
+    vel.y += this.mesh.userData.gravity * delta;
+
+    // 跳躍
+    if (jumpRequested && this.mesh.userData.isOnFloor) {
+      vel.y = this.jumpForce;
+      this.mesh.userData.isOnFloor = false;
+    }
+
+    // 更新位置
+    pos.x += vel.x * delta;
+    pos.y += vel.y * delta;
+    pos.z += vel.z * delta;
+
+    // 地面碰撞
+    if (pos.y <= this.floorY) {
+      pos.y = this.floorY;
+      vel.y = 0;
+      this.mesh.userData.isOnFloor = true;
+    }
+
+    // 角色旋轉: 面向移動方向
+    const hSpeed = Math.sqrt(vel.x * vel.x + vel.z * vel.z);
+    this.mesh.userData.velocityHorizontal = hSpeed;
+    if (hSpeed > 0.05) {
+      const targetAngle = Math.atan2(vel.x, vel.z);
+      // 平滑旋轉
+      const currentAngle = this.mesh.rotation.y;
+      let diff = targetAngle - currentAngle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      this.mesh.rotation.y += diff * Math.min(1, 10 * delta);
+    }
+  }
+}
+
+// ============================================================
+// 3. 鏡頭跟隨 (FollowCamera)
+// ============================================================
+class FollowCamera {
+  constructor(camera, target, options = {}) {
+    this.camera = camera;
+    this.target = target;
+
+    // 第三人稱偏移
+    this.offset = options.offset || new THREE.Vector3(0, 2, -6);
+    this.lookOffset = options.lookOffset || new THREE.Vector3(0, 1.5, 0);
+
+    // 平滑速度
+    this.lerpPosition = options.lerpPosition || 0.035;
+    this.lerpLook = options.lerpLook || 0.035;
+
+    // 球面座標
+    this._spherical = new THREE.Spherical();
+    this._sphericalTarget = new THREE.Spherical();
+
+    // 初始偏移量
+    const initDir = this.offset.clone();
+    this._distance = initDir.length();
+    this._spherical.setFromVector3(initDir);
+    this._sphericalTarget.copy(this._spherical);
+
+    // 初始化相機位置
+    this._updateCamera(true);
+  }
+
+  // 更新球面目標 (滑鼠/觸控旋轉用)
+  rotate(deltaX, deltaY) {
+    this._sphericalTarget.theta -= deltaX * 0.005;
+    this._sphericalTarget.phi = math.clamp(
+      this._sphericalTarget.phi - deltaY * 0.005,
+      0.1, Math.PI - 0.1
+    );
+  }
+
+  // 每幀更新
+  update(delta, charRotationY) {
+    // 球面插值
+    this._spherical.theta = math.lerp(
+      this._spherical.theta, this._sphericalTarget.theta,
+      math.lerpCoefFPS(this.lerpPosition)
+    );
+    this._spherical.phi = math.lerp(
+      this._spherical.phi, this._sphericalTarget.phi,
+      math.lerpCoefFPS(this.lerpPosition)
+    );
+    this._spherical.radius = math.lerp(
+      this._spherical.radius, this._distance,
+      math.lerpCoefFPS(this.lerpPosition)
+    );
+
+    // 計算位置偏移 (球面 → 笛卡爾)
+    const offset = new THREE.Vector3().setFromSpherical(this._spherical);
+
+    // 目標位置 = 人物位置 + 偏移
+    const targetPos = this.target.position.clone().add(this.lookOffset);
+    this.camera.position.lerp(
+      targetPos.clone().add(offset),
+      math.lerpCoefFPS(this.lerpPosition)
+    );
+
+    // 看向目標
+    const lookTarget = targetPos.clone();
+    this.camera.lookAt(lookTarget);
+  }
+
+  _updateCamera(snap = false) {
+    const offset = new THREE.Vector3().setFromSpherical(this._spherical);
+    const targetPos = this.target.position.clone().add(this.lookOffset);
+    this.camera.position.copy(targetPos).add(offset);
+    this.camera.lookAt(targetPos);
+  }
+}
+
+// ============================================================
+// 4. 建立場景
+// ============================================================
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x87CEEB, 60, 120);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 200);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+document.body.prepend(renderer.domElement);
+
+// 光照
+const ambient = new THREE.HemisphereLight(0x87CEEB, 0x3a7a3a, 0.6);
+scene.add(ambient);
+
+const sun = new THREE.DirectionalLight(0xffeedd, 2);
+sun.position.set(30, 40, -20);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 0.5;
+sun.shadow.camera.far = 80;
+sun.shadow.camera.left = -30;
+sun.shadow.camera.right = 30;
+sun.shadow.camera.top = 30;
+sun.shadow.camera.bottom = -30;
+scene.add(sun);
+
+const fill = new THREE.DirectionalLight(0x8888ff, 0.3);
+fill.position.set(-20, 10, 20);
+scene.add(fill);
+
+// 地面
+const groundGeo = new THREE.PlaneGeometry(120, 120);
+const groundMat = new THREE.MeshStandardMaterial({
+  color: 0x8cb87a,
+  roughness: 0.9,
+  metalness: 0
+});
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// 地板網格
+const grid = new THREE.GridHelper(120, 40, 0x6a9a5a, 0x6a9a5a);
+grid.position.y = 0.01;
+grid.material.transparent = true;
+grid.material.opacity = 0.3;
+scene.add(grid);
+
+// ============================================================
+// 5. 載入原始 Kid 角色
+// ============================================================
+let character, mixer, currentAction;
+let _animClips = [];
+const animNames = ['idle', 'run', 'air', 'bored'];
+
+async function loadKidCharacter() {
+  const info = document.getElementById('info');
+  info.textContent = '初始化 Draco 解碼器...';
+  const loader = new CustomDRACOLoader();
+
+  const files = [
+    ['角色模型', './assets/kid.bin'],
+    ['骨骼', './assets/kid-bones.bin'],
+    ['待機動畫', './assets/kid-idle.bin'],
+    ['跑步動畫', './assets/kid-run.bin'],
+    ['跳躍動畫', './assets/kid-air.bin'],
+    ['無聊動畫', './assets/kid-bored.bin'],
+  ];
+
+  try {
+    const results = [];
+    for (const [label, url] of files) {
+      info.textContent = '載入 ' + label + '...';
+      results.push(await loader.loadGeometry(url));
+    }
+    const [meshGeo, bonesGeo, ...animGeos] = results;
+
+    info.textContent = '建立角色...';
+    character = createSkin(meshGeo, bonesGeo);
+    character.castShadow = true;
+    character.position.set(0, 0, 0);
+    scene.add(character);
+
+    // 影子圓
+    const shadowMat = new THREE.MeshBasicMaterial({
+      color: 0x000000, transparent: true, opacity: 0.25, depthWrite: false
+    });
+    const shadow = new THREE.Mesh(new THREE.CircleGeometry(0.5, 16), shadowMat);
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.y = 0.01;
+    shadow.name = 'shadow';
+    scene.add(shadow);
+
+    // 動畫混合器
+    mixer = new THREE.AnimationMixer(character);
+    _animClips = animGeos.map((g, i) => createSkinAnimation(animNames[i], g));
+    currentAction = mixer.clipAction(_animClips[0]);
+    currentAction.enabled = true;
+    currentAction.setEffectiveTimeScale(1);
+    currentAction.setEffectiveWeight(1);
+    currentAction.play();
+    mixer.update(0.1);
+    character.updateMatrixWorld();
+    character.skeleton.computeBoneTexture();
+
+    document.getElementById('info').textContent = 'WASD / 方向鍵 移動 · 空白鍵 / 滑鼠右鍵 跳躍';
+    return character;
+  } catch (err) {
+    console.error('角色載入失敗:', err);
+    document.getElementById('info').textContent = '角色載入失敗: ' + err.message;
+    throw err;
+  }
+}
+
+// ============================================================
+// 6. 初始化系統 (在角色載入後)
+// ============================================================
+const controls = new Controls({ get position() { return character ? character.position : { x: 0, y: 0, z: 0 }; } });
+
+async function init() {
+  await loadKidCharacter();
+
+  const physics = new CharacterPhysics(character, {
+    positionForce: 8, damp: 0.92, jumpForce: 7, floorY: 0
+  });
+  const followCam = new FollowCamera(camera, character, {
+    offset: new THREE.Vector3(0, 2.5, -7),
+    lookOffset: new THREE.Vector3(0, 1.5, 0),
+    lerpPosition: 0.035,
+    lerpLook: 0.035
+  });
+
+  return { physics, followCam };
+}
+
+let physics, followCam;
+init().then(sys => { physics = sys.physics; followCam = sys.followCam; }).catch(e => console.error('Init failed:', e));
+
+// 動畫切換（根據速度）
+function updateAnimation(speed) {
+  if (!mixer || !currentAction || _animClips.length === 0) return;
+  const targetIdx = speed > 0.3 ? 1 : 0; // idle→run
+  if (currentAction._clip.name !== animNames[targetIdx]) {
+    const prev = currentAction;
+    currentAction = mixer.clipAction(_animClips[targetIdx]);
+    if (currentAction) {
+      prev.fadeOut(0.25);
+      currentAction.reset().enabled = true;
+      currentAction.setEffectiveTimeScale(1);
+      currentAction.setEffectiveWeight(1);
+      currentAction.fadeIn(0.25);
+      currentAction.play();
+    }
+  }
+}
+
+// 滑鼠拖曳旋轉鏡頭
+let isDragging = false;
+let lastMouse = { x: 0, y: 0 };
+
+renderer.domElement.addEventListener('mousedown', (e) => {
+  if (e.button === 0) {
+    isDragging = true;
+    lastMouse.x = e.clientX;
+    lastMouse.y = e.clientY;
+  }
+});
+
+window.addEventListener('mousemove', (e) => {
+  if (isDragging) {
+    const dx = e.clientX - lastMouse.x;
+    const dy = e.clientY - lastMouse.y;
+    if (followCam) followCam.rotate(-dx, -dy);
+    lastMouse.x = e.clientX;
+    lastMouse.y = e.clientY;
+  }
+});
+
+window.addEventListener('mouseup', () => { isDragging = false; });
+
+// 觸控支援
+let touchId = null;
+let lastTouch = { x: 0, y: 0 };
+
+renderer.domElement.addEventListener('touchstart', (e) => {
+  if (e.touches.length === 1 && touchId === null) {
+    touchId = e.touches[0].identifier;
+    lastTouch.x = e.touches[0].clientX;
+    lastTouch.y = e.touches[0].clientY;
+    isDragging = true;
+  }
+}, { passive: true });
+
+renderer.domElement.addEventListener('touchmove', (e) => {
+  if (isDragging && touchId !== null) {
+    for (const touch of e.touches) {
+      if (touch.identifier === touchId) {
+        const dx = touch.clientX - lastTouch.x;
+        const dy = touch.clientY - lastTouch.y;
+        if (followCam) followCam.rotate(-dx * 0.5, -dy * 0.5);
+        lastTouch.x = touch.clientX;
+        lastTouch.y = touch.clientY;
+        break;
+      }
+    }
+  }
+}, { passive: true });
+
+renderer.domElement.addEventListener('touchend', (e) => {
+  if (touchId !== null) {
+    let found = false;
+    for (const touch of e.touches) {
+      if (touch.identifier === touchId) { found = true; break; }
+    }
+    if (!found) { touchId = null; isDragging = false; }
+  }
+}, { passive: true });
+
+// ============================================================
+// 7. 裝飾物件
+// ============================================================
+function addTree(x, z, scale = 1) {
+  const group = new THREE.Group();
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x8B5A2B, roughness: 0.9 });
+  const leafMat = new THREE.MeshStandardMaterial({ color: 0x3a8a3a, roughness: 0.8 });
+
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2 * scale, 0.3 * scale, 1.2 * scale, 6), trunkMat);
+  trunk.position.y = 0.6 * scale;
+  trunk.castShadow = true;
+  group.add(trunk);
+
+  const crown = new THREE.Mesh(new THREE.SphereGeometry(0.8 * scale, 8, 6), leafMat);
+  crown.position.y = 1.6 * scale;
+  crown.castShadow = true;
+  group.add(crown);
+
+  group.position.set(x, 0, z);
+  scene.add(group);
+}
+
+function addRock(x, z, size = 0.3) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x888888, roughness: 0.9, metalness: 0.1
+  });
+  const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(size, 0), mat);
+  rock.position.set(x, size * 0.3, z);
+  rock.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, 0);
+  rock.scale.y = 0.6 + Math.random() * 0.4;
+  rock.castShadow = true;
+  rock.receiveShadow = true;
+  scene.add(rock);
+}
+
+function addHouse(x, z) {
+  const group = new THREE.Group();
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0xE8D5B7, roughness: 0.8 });
+  const roofMat = new THREE.MeshStandardMaterial({ color: 0xB54B3D, roughness: 0.7 });
+
+  const walls = new THREE.Mesh(new THREE.BoxGeometry(2, 1.2, 2), wallMat);
+  walls.position.y = 0.6;
+  walls.castShadow = true;
+  walls.receiveShadow = true;
+  group.add(walls);
+
+  const roof = new THREE.Mesh(new THREE.ConeGeometry(1.5, 0.8, 4), roofMat);
+  roof.position.y = 1.6;
+  roof.rotation.y = Math.PI / 4;
+  roof.castShadow = true;
+  group.add(roof);
+
+  group.position.set(x, 0, z);
+  scene.add(group);
+}
+
+// 隨機生成裝飾
+for (let i = 0; i < 30; i++) {
+  const angle = Math.random() * Math.PI * 2;
+  const dist = 8 + Math.random() * 40;
+  const x = Math.cos(angle) * dist;
+  const z = Math.sin(angle) * dist;
+  addTree(x, z, 0.6 + Math.random() * 0.8);
+}
+
+for (let i = 0; i < 20; i++) {
+  const angle = Math.random() * Math.PI * 2;
+  const dist = 5 + Math.random() * 35;
+  const x = Math.cos(angle) * dist;
+  const z = Math.sin(angle) * dist;
+  addRock(x, z, 0.2 + Math.random() * 0.4);
+}
+
+addHouse(-6, -8);
+addHouse(8, -5);
+addHouse(-10, 7);
+addHouse(12, 6);
+
+// 標記中心區域
+const markerMat = new THREE.MeshBasicMaterial({
+  color: 0xffffff, transparent: true, opacity: 0.15, depthWrite: false
+});
+const marker = new THREE.Mesh(new THREE.RingGeometry(3, 3.5, 32), markerMat);
+marker.rotation.x = -Math.PI / 2;
+marker.position.y = 0.02;
+scene.add(marker);
+
+// ============================================================
+// 8. 遊戲循環
+// ============================================================
+let prevTime = performance.now();
+
+function animate() {
+  requestAnimationFrame(animate);
+
+  const now = performance.now();
+  const delta = Math.min((now - prevTime) / 1000, 0.05);
+  prevTime = now;
+
+  if (!character || !physics || !followCam) {
+    renderer.render(scene, camera);
+    return;
+  }
+
+  // 取得輸入
+  const input = controls.getInput();
+  const jump = controls.jumpRequested;
+
+  // 角色物理更新
+  physics.update(delta, input, jump, camera.quaternion);
+
+  // 動畫更新
+  if (mixer) {
+    const speed = character.userData.velocityHorizontal || 0;
+    updateAnimation(speed);
+    mixer.update(delta);
+  }
+
+  // 陰影跟隨
+  const shadow = scene.getObjectByName('shadow');
+  if (shadow) {
+    shadow.position.x = character.position.x;
+    shadow.position.z = character.position.z;
+  }
+
+  // 鏡頭跟隨更新
+  followCam.update(delta);
+
+  // 渲染
+  renderer.render(scene, camera);
+}
+
+animate();
+
+// ============================================================
+// 9. 視窗調整
+// ============================================================
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+console.log('Summer Afternoon - 人物運動 & 鏡頭跟隨展示');
+console.log('WASD/方向鍵移動 | 滑鼠左鍵拖曳旋轉鏡頭 | 空白鍵/右鍵跳躍');
+</script>
+</body>
+</html>

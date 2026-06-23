@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Summer Afternoon - Kid Character Viewer</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #1a1a2e; }
+  canvas { display: block; }
+  #info {
+    position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
+    color: #aaa; font-family: 'Segoe UI', sans-serif; font-size: 13px;
+    background: rgba(0,0,0,0.6); padding: 8px 16px; border-radius: 6px;
+    pointer-events: none; text-align: center;
+  }
+  #controls {
+    position: absolute; top: 20px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 8px; z-index: 10;
+  }
+  #controls button {
+    background: rgba(255,255,255,0.1); color: #ccc; border: 1px solid rgba(255,255,255,0.2);
+    padding: 6px 14px; border-radius: 4px; cursor: pointer; font-size: 13px; font-family: 'Segoe UI', sans-serif;
+  }
+  #controls button:hover { background: rgba(255,255,255,0.2); }
+  #controls button.active { background: #4a9eff; color: #fff; border-color: #4a9eff; }
+</style>
+</head>
+<body>
+<div id="controls">
+  <button data-anim="0" class="active">idle</button>
+  <button data-anim="1">run</button>
+  <button data-anim="2">air</button>
+  <button data-anim="3">bored</button>
+</div>
+<div id="info">滑鼠拖曳旋轉 · 滾輪縮放</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+
+// ============================================================
+// 自訂二進位解碼器 (還原 CustomDRACOLoader)
+// ============================================================
+const decoder$1 = new TextDecoder();
+const TYPED_ARRAYS = {
+  'Float32Array': Float32Array,
+  'Uint8Array': Uint8Array,
+  'Uint16Array': Uint16Array,
+  'Uint32Array': Uint32Array,
+  'Int8Array': Int8Array,
+  'Int16Array': Int16Array,
+  'Int32Array': Int32Array,
+};
+
+class CustomDRACOLoader {
+  constructor() {
+    this.dracoLoader = new DRACOLoader();
+    this.dracoLoader.setDecoderPath('./assets/libs/draco/');
+    this.dracoLoader.preload();
+  }
+
+  async loadGeometry(url) {
+    const response = await fetch(url);
+    const buffer = await response.arrayBuffer();
+    const data = new Uint8Array(buffer);
+
+    // 自訂格式: [10-bytes JSON長度][JSON元數據][Draco壓縮數據]
+    const jsonLen = parseInt(decoder$1.decode(data.slice(0, 10)));
+    const metadata = JSON.parse(decoder$1.decode(data.slice(10, 10 + jsonLen)));
+    const dracoData = data.slice(10 + jsonLen);
+
+    // 建立屬性 ID/類型映射
+    const attributeIDs = {};
+    const attributeTypes = {};
+    metadata.attributes.forEach(([name, typeStr], id) => {
+      attributeIDs[name] = id;
+      attributeTypes[name] = TYPED_ARRAYS[typeStr];
+    });
+
+    // 用 DRACOLoader 解碼
+    const geometry = await new Promise((resolve, reject) => {
+      this.dracoLoader.decodeGeometry(dracoData, 'application/octet-stream', attributeIDs, attributeTypes, (geo) => {
+        if (metadata.userData) geo.userData = metadata.userData;
+        resolve(geo);
+      }, reject);
+    });
+
+    return geometry;
+  }
+
+  dispose() {
+    this.dracoLoader.dispose();
+  }
+}
+
+// ============================================================
+// 建立骨骼 (還原 createSkin)
+// ============================================================
+function createSkin(meshGeo, bonesGeo) {
+  const bones = [];
+  const positionAttr = bonesGeo.attributes.position;
+  const quaternionAttr = bonesGeo.attributes.quaternion;
+  const scaleAttr = bonesGeo.attributes.scale;
+  const hierarchyAttr = bonesGeo.attributes.hierarchy;
+  const boneCount = positionAttr.count;
+
+  for (let i = 0; i < boneCount; i++) {
+    const bone = new THREE.Bone();
+    bone.name = `bone_${i}`;
+    bone.position.fromArray(positionAttr.array, i * 3);
+    bone.quaternion.fromArray(quaternionAttr.array, i * 4).normalize();
+    bone.scale.fromArray(scaleAttr.array, i * 3);
+    bones.push(bone);
+  }
+
+  const rootBones = [];
+  for (let i = 0; i < boneCount; i++) {
+    const parentIdx = hierarchyAttr.array[i] - 1;
+    if (parentIdx === -1) {
+      rootBones.push(i);
+    } else {
+      bones[parentIdx].add(bones[i]);
+    }
+  }
+
+  const skeleton = new THREE.Skeleton(bones);
+  const material = new THREE.MeshStandardMaterial({
+    color: 0x4a9eff, roughness: 0.3, metalness: 0.05,
+    skinning: true,
+  });
+  const mesh = new THREE.SkinnedMesh(meshGeo, material);
+  rootBones.forEach(i => mesh.add(skeleton.bones[i]));
+  mesh.bind(skeleton);
+  mesh.normalizeSkinWeights();
+  return mesh;
+}
+
+// ============================================================
+// 建立動畫 (還原 createSkinAnimation)
+// ============================================================
+function createSkinAnimation(name, animGeo) {
+  const { frames, fps } = animGeo.userData;
+  const boneCount = animGeo.attributes.position.count / frames;
+  const duration = frames / fps;
+  const timeStep = duration / (frames - 1);
+  const times = Array.from({ length: frames }, (_, i) => i * timeStep);
+
+  const tracks = [];
+  ['position', 'quaternion', 'scale'].forEach(attrName => {
+    const attr = animGeo.attributes[attrName];
+    if (!attr) return;
+    const itemSize = attr.itemSize;
+    const fullArray = attr.array;
+
+    for (let b = 0; b < boneCount; b++) {
+      const trackName = `bone_${b}.${attrName}`;
+      const values = [];
+      for (let f = 0; f < frames; f++) {
+        const offset = f * boneCount * itemSize + b * itemSize;
+        for (let j = 0; j < itemSize; j++) {
+          values.push(fullArray[offset + j]);
+        }
+      }
+      const TrackClass = itemSize === 4 ? THREE.QuaternionKeyframeTrack : THREE.VectorKeyframeTrack;
+      tracks.push(new TrackClass(trackName, times, values, THREE.InterpolateLinear));
+    }
+  });
+
+  return new THREE.AnimationClip(name, duration, tracks);
+}
+
+// ============================================================
+// 場景建立
+// ============================================================
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1a1a2e);
+
+const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(4, 3, 6);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 1.2, 0);
+controls.update();
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+
+// 光照
+const ambient = new THREE.HemisphereLight(0x87CEEB, 0x3a7a3a, 0.5);
+scene.add(ambient);
+
+const sun = new THREE.DirectionalLight(0xffeedd, 2.5);
+sun.position.set(8, 12, -6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.camera.near = 0.5;
+sun.shadow.camera.far = 20;
+sun.shadow.camera.left = -5;
+sun.shadow.camera.right = 5;
+sun.shadow.camera.top = 5;
+sun.shadow.camera.bottom = -5;
+scene.add(sun);
+
+const fill = new THREE.DirectionalLight(0x8888ff, 0.3);
+fill.position.set(-5, 3, 8);
+scene.add(fill);
+
+// 地面
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(12, 12),
+  new THREE.MeshStandardMaterial({ color: 0x2a2a4a, roughness: 0.8, metalness: 0.2 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.01;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const grid = new THREE.GridHelper(10, 20, 0x4444aa, 0x3333aa);
+grid.position.y = 0;
+scene.add(grid);
+
+// ============================================================
+// 載入角色
+// ============================================================
+const loader = new CustomDRACOLoader();
+let character, mixer, clips, currentAction;
+
+async function loadCharacter() {
+  try {
+    const [meshGeo, bonesGeo, ...animGeos] = await Promise.all([
+      loader.loadGeometry('./assets/kid.bin'),
+      loader.loadGeometry('./assets/kid-bones.bin'),
+      loader.loadGeometry('./assets/kid-idle.bin'),
+      loader.loadGeometry('./assets/kid-run.bin'),
+      loader.loadGeometry('./assets/kid-air.bin'),
+      loader.loadGeometry('./assets/kid-bored.bin'),
+    ]);
+
+    character = createSkin(meshGeo, bonesGeo);
+    character.scale.setScalar(1);
+    character.position.y = 0;
+    character.castShadow = true;
+    scene.add(character);
+
+    mixer = new THREE.AnimationMixer(character);
+
+    const animNames = ['idle', 'run', 'air', 'bored'];
+    clips = animGeos.map((geo, i) => createSkinAnimation(animNames[i], geo));
+
+    // 播放 idle
+    currentAction = mixer.clipAction(clips[0]);
+    currentAction.enabled = true;
+    currentAction.setEffectiveTimeScale(1);
+    currentAction.setEffectiveWeight(1);
+    currentAction.play();
+    mixer.update(0.1);
+    character.updateMatrixWorld();
+    character.skeleton.computeBoneTexture();
+
+    // 切換動畫按鈕
+    document.querySelectorAll('#controls button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.dataset.anim);
+        document.querySelectorAll('#controls button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+
+        if (currentAction) {
+          currentAction.fadeOut(0.3);
+        }
+        currentAction = mixer.clipAction(clips[idx]);
+        currentAction.reset();
+        currentAction.enabled = true;
+        currentAction.setEffectiveTimeScale(1);
+        currentAction.setEffectiveWeight(1);
+        currentAction.fadeIn(0.3);
+        currentAction.play();
+      });
+    });
+
+    document.getElementById('info').textContent = '角色載入成功！按鈕切換動畫';
+  } catch (err) {
+    console.error('載入失敗:', err);
+    document.getElementById('info').textContent = `載入失敗: ${err.message}`;
+  }
+}
+
+await loadCharacter();
+
+// ============================================================
+// 動畫循環
+// ============================================================
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const delta = clock.getDelta();
+
+  if (mixer) mixer.update(delta);
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+animate();
+
+// 視窗調整
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
